@@ -18,6 +18,7 @@ import {
   Layers,
   Tag,
   GraduationCap,
+  TrendingUp,
 } from "lucide-react"
 
 const adminNav = [
@@ -31,6 +32,7 @@ const adminNav = [
   { label: "Mentor Management", href: "/admin/mentors", icon: UserCheck },
   { label: "Referrals & Placements", href: "/admin/referrals", icon: Share2 },
   { label: "Analytics Center", href: "/admin/analytics", icon: BarChart3 },
+  { label: "Student Progress", href: "/admin/progress", icon: TrendingUp },
   { label: "System Controls", href: "/admin/settings", icon: Settings },
 ]
 

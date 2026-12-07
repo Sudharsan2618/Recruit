@@ -589,6 +589,119 @@ async def revoke_course_access(
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# PROGRESS REPORTING (student progress by course / by user)
+# ══════════════════════════════════════════════════════════════════════════
+
+@router.get("/progress/courses")
+async def progress_by_course(
+    admin: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Per-course progress rollup across all enrolled students."""
+    rows = await db.execute(text("""
+        SELECT c.course_id, c.title, c.is_published,
+               COUNT(e.enrollment_id) AS enrolled,
+               COALESCE(ROUND(AVG(e.progress_percentage), 1), 0) AS avg_progress,
+               COUNT(*) FILTER (WHERE e.status = 'completed' OR e.progress_percentage >= 100) AS completed,
+               COUNT(*) FILTER (WHERE COALESCE(e.progress_percentage, 0) > 0
+                                  AND e.progress_percentage < 100
+                                  AND e.status <> 'completed') AS in_progress,
+               COUNT(*) FILTER (WHERE COALESCE(e.progress_percentage, 0) = 0) AS not_started
+        FROM courses c
+        LEFT JOIN enrollments e ON e.course_id = c.course_id
+        GROUP BY c.course_id, c.title, c.is_published
+        ORDER BY enrolled DESC, c.title
+    """))
+    out = []
+    for r in rows.mappings().all():
+        row = dict(r)
+        row["avg_progress"] = float(row["avg_progress"] or 0)
+        out.append(row)
+    return {"courses": out}
+
+
+@router.get("/progress/enrollments")
+async def progress_enrollments(
+    course_id: Optional[int] = Query(None, description="Filter to one course"),
+    search: str = Query("", description="Search student name/email"),
+    limit: int = Query(100, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    admin: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Flat per-student-per-course progress rows (modules/lessons completed, %)."""
+    params: dict = {"limit": limit, "offset": offset, "course_id": course_id}
+    where = ["1=1"]
+    if course_id is not None:
+        where.append("e.course_id = :course_id")
+    if search:
+        where.append("""(LOWER(u.email) LIKE :search
+            OR LOWER(COALESCE(s.first_name,'')) LIKE :search
+            OR LOWER(COALESCE(s.last_name,'')) LIKE :search)""")
+        params["search"] = f"%{search.lower()}%"
+    where_sql = " AND ".join(where)
+
+    count_q = await db.execute(
+        text(f"""SELECT COUNT(*) FROM enrollments e
+                 JOIN students s ON s.student_id = e.student_id
+                 JOIN users u ON u.user_id = s.user_id
+                 WHERE {where_sql}"""),
+        params,
+    )
+    total = count_q.scalar() or 0
+
+    data_q = await db.execute(text(f"""
+        WITH mod_stats AS (
+            SELECT e.enrollment_id, m.module_id,
+                   COUNT(l.lesson_id) AS tot,
+                   COUNT(lp.lesson_id) FILTER (WHERE lp.is_completed) AS done
+            FROM enrollments e
+            JOIN modules m ON m.course_id = e.course_id
+            JOIN lessons l ON l.module_id = m.module_id
+            LEFT JOIN lesson_progress lp
+                   ON lp.enrollment_id = e.enrollment_id AND lp.lesson_id = l.lesson_id
+            GROUP BY e.enrollment_id, m.module_id
+        ),
+        agg AS (
+            SELECT enrollment_id,
+                   COUNT(*) AS total_modules,
+                   COUNT(*) FILTER (WHERE done = tot AND tot > 0) AS completed_modules,
+                   SUM(tot) AS total_lessons,
+                   SUM(done) AS completed_lessons
+            FROM mod_stats GROUP BY enrollment_id
+        )
+        SELECT e.enrollment_id, s.student_id, u.email,
+               s.first_name, s.last_name,
+               c.course_id, c.title AS course_title,
+               e.status, e.progress_percentage, e.enrolled_at, e.completed_at,
+               COALESCE(a.total_modules, 0) AS total_modules,
+               COALESCE(a.completed_modules, 0) AS completed_modules,
+               COALESCE(a.total_lessons, 0) AS total_lessons,
+               COALESCE(a.completed_lessons, 0) AS completed_lessons,
+               (SELECT MAX(lp.last_accessed_at) FROM lesson_progress lp
+                 WHERE lp.enrollment_id = e.enrollment_id) AS last_active
+        FROM enrollments e
+        JOIN students s ON s.student_id = e.student_id
+        JOIN users u ON u.user_id = s.user_id
+        JOIN courses c ON c.course_id = e.course_id
+        LEFT JOIN agg a ON a.enrollment_id = e.enrollment_id
+        WHERE {where_sql}
+        ORDER BY c.title, s.first_name, s.last_name
+        LIMIT :limit OFFSET :offset
+    """), params)
+
+    rows = []
+    for r in data_q.mappings().all():
+        row = dict(r)
+        row["name"] = f"{r['first_name'] or ''} {r['last_name'] or ''}".strip() or r["email"]
+        row["progress_percentage"] = float(row["progress_percentage"] or 0)
+        for k in ("total_modules", "completed_modules", "total_lessons", "completed_lessons"):
+            row[k] = int(row[k] or 0)
+        rows.append(row)
+    return {"rows": rows, "total": total}
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # JOB MATCHING HUB
 # ══════════════════════════════════════════════════════════════════════════
 
